@@ -122,8 +122,11 @@ internal sealed class RawFileAccessor : IImageAccessor
 
 internal sealed class WicImageAccessor : IImageAccessor
 {
+    private readonly FileStream _stream;
+    private readonly BitmapDecoder _decoder;
     private readonly BitmapSource _source;
     private readonly int _bytesPerPixel;
+    private readonly object _syncLock = new object();
 
     public string Path { get; }
     public int Width { get; }
@@ -138,20 +141,44 @@ internal sealed class WicImageAccessor : IImageAccessor
 
         Path = path;
 
-        BitmapSource bmp;
-        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        _stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
         {
-            var decoder = BitmapDecoder.Create(fs, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-            bmp = decoder.Frames[0];
-            bmp.Freeze();
+            _decoder = BitmapDecoder.Create(_stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnDemand);
+            var frame = _decoder.Frames[0];
+            var fmt = frame.Format;
+
+            var desired = fmt;
+            if (fmt.BitsPerPixel == 24) desired = PixelFormats.Bgr24;
+            else if (fmt.BitsPerPixel == 32) desired = PixelFormats.Bgra32;
+            else if (fmt.BitsPerPixel == 8) desired = PixelFormats.Gray8;
+            else if (fmt.BitsPerPixel == 16) desired = PixelFormats.Gray16;
+            else desired = PixelFormats.Bgra32;
+
+            if (desired == fmt)
+            {
+                _source = frame;
+            }
+            else
+            {
+                var converted = new FormatConvertedBitmap(frame, desired, null, 0);
+                converted.Freeze();
+                _source = converted;
+            }
+
+            _source.Freeze();
+        }
+        catch
+        {
+            _stream.Dispose();
+            throw;
         }
 
-        Width = bmp.PixelWidth;
-        Height = bmp.PixelHeight;
-        PixelFormat = bmp.Format;
-        Palette = bmp.Palette;
+        Width = _source.PixelWidth;
+        Height = _source.PixelHeight;
+        PixelFormat = _source.Format;
+        Palette = _source.Palette;
         _bytesPerPixel = Math.Max(1, (PixelFormat.BitsPerPixel + 7) / 8);
-        _source = bmp;
     }
 
     public BitmapSource ReadTile(int x, int y, int tileWidth, int tileHeight)
@@ -167,7 +194,11 @@ internal sealed class WicImageAccessor : IImageAccessor
         var h = Math.Min(tileHeight, Height - y);
         var stride = w * _bytesPerPixel;
         var buffer = new byte[stride * h];
-        _source.CopyPixels(new Int32Rect(x, y, w, h), buffer, stride, 0);
+        
+        lock (_syncLock)
+        {
+            _source.CopyPixels(new Int32Rect(x, y, w, h), buffer, stride, 0);
+        }
 
         var tile = BitmapSource.Create(w, h, 96, 96, PixelFormat, Palette, buffer, stride);
         tile.Freeze();
@@ -186,11 +217,15 @@ internal sealed class WicImageAccessor : IImageAccessor
         if (destination.Length < rowBytes)
             throw new ArgumentException("目标缓冲区长度不足。", nameof(destination));
 
-        _source.CopyPixels(new Int32Rect(0, y, Width, 1), destination, rowBytes, 0);
+        lock (_syncLock)
+        {
+            _source.CopyPixels(new Int32Rect(0, y, Width, 1), destination, rowBytes, 0);
+        }
     }
 
     public void Dispose()
     {
+        _stream.Dispose();
     }
 }
 

@@ -9,14 +9,14 @@ namespace TiledViewer;
 internal sealed class RawTileRenderer
 {
     private const int BaseTileSize = 256;
-    private const int MaxTileSize = 2048;
-    private const int MaxCachedTiles = 1024;
+    private const int MaxTileSize = 4096;
+    private const int MaxCachedTiles = 4096; // Increased budget for high-res RGB images
     private const double TileLevelHysteresis = 0.10;
 
     private readonly ConcurrentDictionary<long, BitmapSource> _tileCache = new();
     private readonly ConcurrentDictionary<long, byte> _inFlight = new();
-    private readonly SemaphoreSlim _ioGate = new(Environment.ProcessorCount, Environment.ProcessorCount);
-    private readonly ConcurrentQueue<long> _lru = new();
+    private readonly SemaphoreSlim _ioGate = new(Math.Max(8, Environment.ProcessorCount), Math.Max(8, Environment.ProcessorCount));
+    private readonly ConcurrentDictionary<long, long> _lastAccess = new();
 
     private IImageAccessor? _image;
     private Action? _invalidate;
@@ -39,21 +39,60 @@ internal sealed class RawTileRenderer
         ResetState();
     }
 
-    public void OpenImage(string path)
+    public async Task OpenImageAsync(string path)
     {
         _image?.Dispose();
-        _image = new WicImageAccessor(path);
+
+        // Check if we should use the temp raw accessor (e.g. for large images)
+        // Threshold: 100MB uncompressed size or if the file itself is large
+        bool useTempRaw = ShouldUseTempRaw(path);
+
+        if (useTempRaw)
+        {
+            try
+            {
+                _image = await TempRawImageAccessor.CreateAsync(path);
+            }
+            catch
+            {
+                // Fallback to Wic if conversion fails
+                _image = new WicImageAccessor(path);
+            }
+        }
+        else
+        {
+            _image = new WicImageAccessor(path);
+        }
+
         ResetState();
+    }
+
+    private static bool ShouldUseTempRaw(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            if (fi.Length > 50 * 1024 * 1024) return true; // > 50MB file size
+
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var decoder = BitmapDecoder.Create(fs, BitmapCreateOptions.None, BitmapCacheOption.None);
+            var frame = decoder.Frames[0];
+            long uncompressedSize = (long)frame.PixelWidth * frame.PixelHeight * ((frame.Format.BitsPerPixel + 7) / 8);
+
+            return uncompressedSize > 100 * 1024 * 1024; // > 100MB uncompressed
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void ResetState()
     {
         _tileCache.Clear();
         _inFlight.Clear();
+        _lastAccess.Clear();
         _activeTileSize = BaseTileSize;
-        while (_lru.TryDequeue(out _))
-        {
-        }
 
         Scale = 1.0;
         OffsetX = 0.0;
@@ -115,6 +154,8 @@ internal sealed class RawTileRenderer
         var maxTileX = (int)Math.Floor((Math.Max(imgMaxX - 1, 0)) / tileSize);
         var maxTileY = (int)Math.Floor((Math.Max(imgMaxY - 1, 0)) / tileSize);
 
+        var now = DateTime.UtcNow.Ticks;
+
         for (var ty = minTileY; ty <= maxTileY; ty++)
         {
             for (var tx = minTileX; tx <= maxTileX; tx++)
@@ -122,7 +163,7 @@ internal sealed class RawTileRenderer
                 var key = MakeKey(tileSize, tx, ty);
                 if (_tileCache.TryGetValue(key, out var tile))
                 {
-                    _lru.Enqueue(key);
+                    _lastAccess[key] = now;
                     var dst = TileToViewRect(tileSize, tx, ty, tile.PixelWidth, tile.PixelHeight, dpi);
                     dc.DrawImage(tile, dst);
                     continue;
@@ -139,7 +180,10 @@ internal sealed class RawTileRenderer
             }
         }
 
-        TrimCache();
+        PreloadAdjacentTiles(tileSize, minTileX, minTileY, maxTileX, maxTileY);
+
+        var requiredTilesCount = (maxTileY - minTileY + 1) * (maxTileX - minTileX + 1);
+        TrimCache(now, requiredTilesCount);
     }
 
     private bool TryDrawFromParent(DrawingContext dc, DpiScale dpi, int tileSize, int tileX, int tileY)
@@ -253,10 +297,10 @@ internal sealed class RawTileRenderer
     private static int GetDesiredLevel(double scale, int maxLevel)
     {
         var level = 0;
-        var s = scale;
-        while (s < 0.5 && level < maxLevel)
+        // Aim for tile size on screen to be around 300-600 pixels.
+        // If scale is 0.1, 4096 * 0.1 = 409 pixels (Level 4).
+        while (level < maxLevel && (BaseTileSize << level) * scale < 300)
         {
-            s *= 2.0;
             level++;
         }
 
@@ -284,7 +328,7 @@ internal sealed class RawTileRenderer
                 var tile = image.ReadTile(tileX * tileSize, tileY * tileSize, tileSize, tileSize);
                 tile.Freeze();
                 _tileCache[key] = tile;
-                _lru.Enqueue(key);
+                _lastAccess[key] = DateTime.UtcNow.Ticks;
             }
             finally
             {
@@ -305,13 +349,66 @@ internal sealed class RawTileRenderer
         }
     }
 
-    private void TrimCache()
+    private void TrimCache(long currentFrameTime, int requiredTilesCount)
     {
-        if (_tileCache.Count <= MaxCachedTiles) return;
+        long activePixels = (long)_activeTileSize * _activeTileSize;
+        long basePixels = (long)BaseTileSize * BaseTileSize;
+        long limit = (MaxCachedTiles * basePixels) / activePixels;
+        
+        // CRITICAL: Never set a limit lower than what's needed for the current viewport 
+        // plus some buffer (for preloading/panning).
+        limit = Math.Max(limit, requiredTilesCount + 32); 
 
-        while (_tileCache.Count > MaxCachedTiles && _lru.TryDequeue(out var key))
+        if (_tileCache.Count <= limit) return;
+
+        var items = _lastAccess.ToArray();
+        Array.Sort(items, (a, b) => a.Value.CompareTo(b.Value));
+
+        foreach (var item in items)
         {
-            _tileCache.TryRemove(key, out _);
+            if (_tileCache.Count <= limit) break;
+            
+            // Never remove tiles used in the current frame
+            if (item.Value >= currentFrameTime) continue;
+
+            if (_tileCache.TryRemove(item.Key, out _))
+            {
+                _lastAccess.TryRemove(item.Key, out _);
+            }
+            else
+            {
+                _lastAccess.TryRemove(item.Key, out _);
+            }
+        }
+    }
+
+    private void PreloadAdjacentTiles(int tileSize, int minTileX, int minTileY, int maxTileX, int maxTileY)
+    {
+        var image = _image;
+        if (image is null) return;
+
+        var maxX = Math.Max(0, (image.Width + tileSize - 1) / tileSize - 1);
+        var maxY = Math.Max(0, (image.Height + tileSize - 1) / tileSize - 1);
+
+        var preMinX = Math.Max(0, minTileX - 1);
+        var preMinY = Math.Max(0, minTileY - 1);
+        var preMaxX = Math.Min(maxX, maxTileX + 1);
+        var preMaxY = Math.Min(maxY, maxTileY + 1);
+
+        for (var ty = preMinY; ty <= preMaxY; ty++)
+        {
+            for (var tx = preMinX; tx <= preMaxX; tx++)
+            {
+                if (tx >= minTileX && tx <= maxTileX && ty >= minTileY && ty <= maxTileY)
+                    continue;
+
+                var key = MakeKey(tileSize, tx, ty);
+                if (_tileCache.ContainsKey(key)) continue;
+                if (_inFlight.ContainsKey(key)) continue;
+
+                if (_inFlight.TryAdd(key, 0))
+                    _ = LoadTileAsync(tileSize, tx, ty, key);
+            }
         }
     }
 
@@ -323,6 +420,7 @@ internal sealed class RawTileRenderer
             512 => 1,
             1024 => 2,
             2048 => 3,
+            4096 => 4,
             _ => 15
         };
 

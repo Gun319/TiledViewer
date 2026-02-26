@@ -64,12 +64,12 @@ public sealed class RawTiledImageViewer : FrameworkElement, IScrollInfo
         InvalidateVisual();
     }
 
-    public void OpenImage(string path)
+    public async Task OpenImageAsync(string path)
     {
         if (string.IsNullOrWhiteSpace(path))
             throw new InvalidDataException("路径为空。");
 
-        _renderer.OpenImage(path);
+        await _renderer.OpenImageAsync(path);
         UpdateScalingMode();
         UpdateScrollInfo();
         InvalidateVisual();
@@ -133,6 +133,7 @@ public sealed class RawTiledImageViewer : FrameworkElement, IScrollInfo
         _isPanning = true;
         _panStartMouse = e.GetPosition(this);
         _panStartOffset = new Vector(_renderer.OffsetX, _renderer.OffsetY);
+        RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.LowQuality);
         CaptureMouse();
         e.Handled = true;
     }
@@ -162,6 +163,7 @@ public sealed class RawTiledImageViewer : FrameworkElement, IScrollInfo
 
         _isPanning = false;
         ReleaseMouseCapture();
+        UpdateScalingMode();
         e.Handled = true;
     }
 
@@ -219,7 +221,7 @@ public sealed class RawTiledImageViewer : FrameworkElement, IScrollInfo
 
     private void UpdateScalingMode()
     {
-        RenderOptions.SetBitmapScalingMode(this, _renderer.Scale < 1.0 ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.Fant);
+        RenderOptions.SetBitmapScalingMode(this, _renderer.Scale < 1.0 ? BitmapScalingMode.LowQuality : BitmapScalingMode.Linear);
     }
 
     private void RequestInvalidate()

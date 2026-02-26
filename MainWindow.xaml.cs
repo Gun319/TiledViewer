@@ -60,7 +60,7 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
-    private void OpenPath(string path)
+    private async void OpenPath(string path)
     {
         try
         {
@@ -93,7 +93,19 @@ public partial class MainWindow : Window
                 {
                     _currentIsRaw = false;
                     _currentPath = path;
-                    Viewer.OpenImage(_currentPath);
+
+                    LoadingOverlay.Visibility = Visibility.Visible;
+                    SetUiEnabled(false);
+                    try
+                    {
+                        await Viewer.OpenImageAsync(_currentPath);
+                    }
+                    finally
+                    {
+                        LoadingOverlay.Visibility = Visibility.Collapsed;
+                        SetUiEnabled(true);
+                    }
+
                     _currentWidth = Viewer.ImageWidth;
                     _currentHeight = Viewer.ImageHeight;
                 }

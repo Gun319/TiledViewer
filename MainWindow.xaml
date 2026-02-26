@@ -146,12 +146,33 @@
             BorderBrush="{StaticResource Brush.Border}"
             BorderThickness="1"
             ClipToBounds="True">
-            <ScrollViewer
-                CanContentScroll="True"
-                HorizontalScrollBarVisibility="Auto"
-                VerticalScrollBarVisibility="Auto">
-                <local:RawTiledImageViewer x:Name="Viewer" />
-            </ScrollViewer>
+            <Grid>
+                <ScrollViewer
+                    CanContentScroll="True"
+                    HorizontalScrollBarVisibility="Auto"
+                    VerticalScrollBarVisibility="Auto">
+                    <local:RawTiledImageViewer x:Name="Viewer" />
+                </ScrollViewer>
+
+                <!-- Loading Indicator Overlay -->
+                <Border x:Name="LoadingOverlay" 
+                        Background="#80000000" 
+                        Visibility="Collapsed">
+                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <ProgressBar IsIndeterminate="True" 
+                                     Width="200" 
+                                     Height="6" 
+                                     Background="#40FFFFFF"
+                                     Foreground="{StaticResource Brush.Accent}"
+                                     BorderThickness="0"/>
+                        <TextBlock Text="正在优化加载大图..." 
+                                   Foreground="White" 
+                                   Margin="0,16,0,0" 
+                                   FontSize="14"
+                                   HorizontalAlignment="Center"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
         </Border>
 
         <!--  Status Bar  -->
